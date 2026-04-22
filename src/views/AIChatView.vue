@@ -25,6 +25,32 @@ const showModelSelector = ref(false)
 const authToken = ref('')
 const expandedTools = ref(new Set())
 const showScrollFab = ref(false)
+const showErrorDetails = ref(false)
+
+const parsedError = computed(() => {
+  const raw = chat.error?.message
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw)
+    if (parsed && parsed.__plateError) {
+      return {
+        message: parsed.message || 'An error occurred.',
+        details: parsed.details || null,
+      }
+    }
+  } catch { /* not our payload */ }
+  return { message: raw, details: null }
+})
+
+const formattedErrorDetails = computed(() => {
+  const d = parsedError.value?.details
+  if (!d) return ''
+  try {
+    return JSON.stringify(d, null, 2)
+  } catch {
+    return String(d)
+  }
+})
 
 const normalizeBearerToken = (t) => (!t ? '' : t.startsWith('Bearer ') ? t : `Bearer ${t}`)
 
@@ -1052,7 +1078,28 @@ const suggestions = [
                 shadow-[inset_0_1px_0_rgba(255,255,255,0.8)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]
                 text-sm text-red-700 dark:text-red-300">
               <ExclamationTriangleIcon class="w-4 h-4 flex-shrink-0 mt-0.5 text-red-500 dark:text-red-400" />
-              <span class="leading-relaxed">{{ chat.error.message }}</span>
+              <div class="flex-1 min-w-0">
+                <div class="leading-relaxed">{{ parsedError?.message }}</div>
+                <div v-if="parsedError?.details" class="mt-2">
+                  <button type="button"
+                    @click="showErrorDetails = !showErrorDetails"
+                    class="inline-flex items-center gap-1 text-xs font-medium
+                      text-red-600 dark:text-red-300 hover:text-red-800 dark:hover:text-red-200
+                      transition-colors">
+                    <ChevronRightIcon
+                      class="w-3 h-3 transition-transform"
+                      :class="showErrorDetails ? 'rotate-90' : ''" />
+                    {{ showErrorDetails ? 'Hide details' : 'More details' }}
+                  </button>
+                  <pre v-if="showErrorDetails"
+                    class="mt-2 px-3 py-2 rounded-lg text-[11px] leading-relaxed
+                      whitespace-pre-wrap break-all
+                      bg-red-100/70 dark:bg-red-500/[0.12]
+                      border border-red-200/70 dark:border-red-400/[0.15]
+                      text-red-800 dark:text-red-200
+                      max-h-64 overflow-auto font-mono">{{ formattedErrorDetails }}</pre>
+                </div>
+              </div>
             </div>
           </Transition>
 
