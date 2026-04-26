@@ -27,6 +27,23 @@ const expandedTools = ref(new Set())
 const showScrollFab = ref(false)
 const showErrorDetails = ref(false)
 
+// ─── Cross-frame state sync ────────────────────────────────────────────────
+// Multiple chat iframes (panel + /ai-chat full page) can be mounted in the
+// same browser tab. They share state through:
+//   - localStorage (durable, hydrated on mount)
+//   - BroadcastChannel (live deltas while both are open)
+// The page context (which MFE the user is currently viewing) arrives from
+// the parent shell via postMessage and is attached to each chat request.
+const STATE_KEY = 'plate:assistant:state'
+const RECENTS_KEY = 'plate:assistant:recents'
+const BC_NAME   = 'plate:assistant'
+const pageContext = ref(null)
+const recentPrompts = ref([])
+const mcpInfo = ref({ ready: false, toolCount: 0 })
+const nowTick = ref(Date.now())
+let bc = null
+let suppressBroadcast = false  // flip while applying a remote update
+
 const parsedError = computed(() => {
   const raw = chat.error?.message
   if (!raw) return null
@@ -55,18 +72,77 @@ const formattedErrorDetails = computed(() => {
 const normalizeBearerToken = (t) => (!t ? '' : t.startsWith('Bearer ') ? t : `Bearer ${t}`)
 
 const handleParentMessage = (event) => {
-  if (event?.data?.type === 'plate:auth:token' && event.data.token)
-    authToken.value = normalizeBearerToken(event.data.token)
+  const data = event?.data
+  if (!data) return
+  if (data.type === 'plate:auth:token' && data.token) {
+    authToken.value = normalizeBearerToken(data.token)
+    return
+  }
+  if (data.type === 'plate:assistant:context:active') {
+    // null means "no MFE focused" — clear it.
+    pageContext.value = data.context ?? null
+    return
+  }
+  if (data.type === 'plate:assistant:ask' && typeof data.prompt === 'string') {
+    // Seeded prompt from elsewhere in the app (an "Ask the assistant"
+    // button in an MFE, or a shell shortcut). Drop it in the input and
+    // optionally fire it off without waiting for the user.
+    inputText.value = data.prompt
+    if (data.autoSubmit) {
+      // defer one tick so any v-model updates settle first
+      Promise.resolve().then(() => sendMessage())
+    } else if (textareaEl.value) {
+      textareaEl.value.focus()
+    }
+  }
 }
 
+// Hydrate persisted state once before constructing Chat so initial messages
+// reflect the conversation in progress (from a sibling iframe or prior session).
+const hydrated = (() => {
+  try {
+    const raw = localStorage.getItem(STATE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    return parsed && Array.isArray(parsed.messages) ? parsed : null
+  } catch { return null }
+})()
+if (hydrated?.model) selectedModel.value = hydrated.model
+
 const chat = new Chat({
-  messages: [],
+  messages: hydrated?.messages ?? [],
   transport: new DefaultChatTransport({
     api: `${AI_CHAT_API}/api/chat`,
-    body: () => ({ model: selectedModel.value }),
+    body: () => ({
+      model: selectedModel.value,
+      // clientContext is consumed by ai-chat-api and prepended to the system
+      // prompt so the model knows what the user is currently looking at.
+      ...(pageContext.value ? { clientContext: pageContext.value } : {}),
+    }),
     headers: () => (authToken.value ? { Authorization: authToken.value } : {}),
   }),
 })
+
+const persistState = () => {
+  try {
+    localStorage.setItem(STATE_KEY, JSON.stringify({
+      messages: chat.messages,
+      model: selectedModel.value,
+      updatedAt: Date.now(),
+    }))
+  } catch { /* quota or disabled — not fatal */ }
+}
+
+const broadcastState = () => {
+  if (suppressBroadcast || !bc) return
+  try {
+    bc.postMessage({
+      type: 'state:changed',
+      messages: chat.messages,
+      model: selectedModel.value,
+    })
+  } catch { /* serialization failure — fall through */ }
+}
 
 const messages = computed(() => chat.messages)
 const isLoading = computed(() => chat.status === 'submitted' || chat.status === 'streaming')
@@ -75,28 +151,90 @@ onMounted(async () => {
   const t = localStorage.getItem('plate_auth_token')
   if (t) authToken.value = normalizeBearerToken(t)
   window.addEventListener('message', handleParentMessage)
+
+  // Live sync between sibling chat iframes (panel + full page).
+  if (typeof BroadcastChannel !== 'undefined') {
+    bc = new BroadcastChannel(BC_NAME)
+    bc.onmessage = (ev) => {
+      const data = ev?.data
+      if (!data) return
+      if (data.type === 'state:changed') {
+        suppressBroadcast = true
+        try {
+          chat.messages = data.messages ?? []
+          if (data.model && data.model !== selectedModel.value) selectedModel.value = data.model
+        } finally {
+          suppressBroadcast = false
+        }
+      } else if (data.type === 'clear') {
+        suppressBroadcast = true
+        try { chat.messages = []; expandedTools.value = new Set(); codeStore.clear() }
+        finally { suppressBroadcast = false }
+      }
+    }
+  }
+
+  // Tell the parent shell we're a chat frame so it can relay context here.
+  if (window.parent !== window) {
+    try { window.parent.postMessage({ type: 'plate:assistant:chat-frame:ready' }, '*') }
+    catch { /* cross-origin — parent may not be the shell */ }
+  }
+
+  // Load persisted "recently asked" prompts for the empty-state shortcuts.
+  try {
+    const raw = localStorage.getItem(RECENTS_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed)) recentPrompts.value = parsed.slice(0, 6)
+    }
+  } catch { /* ignore */ }
+
+  // Tick the clock once per minute so the time-aware greeting stays fresh
+  // without re-rendering on every keystroke.
+  const tickId = setInterval(() => { nowTick.value = Date.now() }, 60_000)
+  onUnmounted(() => clearInterval(tickId))
+
   try {
     const res = await fetch(`${AI_CHAT_API}/health`)
     const data = await res.json()
     availableModels.value = data.availableModels || []
-    // Prefer qwen2.5-coder, then any qwen, then any local, then server default
-    const models = data.availableModels || []
-    const preferred = models.find(m => m.startsWith('qwen2.5-coder'))
-      || models.find(m => m.startsWith('qwen'))
-      || models.find(m => m.startsWith('llama'))
-      || models.find(m => m.startsWith('gemma'))
-      || data.model
-      || 'qwen2.5-coder:7b'
-    selectedModel.value = preferred
+    mcpInfo.value = {
+      ready: !!data?.mcp?.ready,
+      toolCount: data?.mcp?.toolCount ?? 0,
+    }
+    // Prefer the persisted model; otherwise pick the best local/default available.
+    if (!hydrated?.model) {
+      const models = data.availableModels || []
+      const preferred = models.find(m => m.startsWith('qwen2.5-coder'))
+        || models.find(m => m.startsWith('qwen'))
+        || models.find(m => m.startsWith('llama'))
+        || models.find(m => m.startsWith('gemma'))
+        || data.model
+        || 'qwen2.5-coder:7b'
+      selectedModel.value = preferred
+    }
   } catch {}
 })
 
-onUnmounted(() => window.removeEventListener('message', handleParentMessage))
+onUnmounted(() => {
+  window.removeEventListener('message', handleParentMessage)
+  if (bc) { bc.close(); bc = null }
+})
+
+const pushRecentPrompt = (text) => {
+  const trimmed = text.trim()
+  if (!trimmed) return
+  // Most-recent-first, deduped, capped at 6.
+  const next = [trimmed, ...recentPrompts.value.filter(p => p !== trimmed)].slice(0, 6)
+  recentPrompts.value = next
+  try { localStorage.setItem(RECENTS_KEY, JSON.stringify(next)) } catch { /* ignore */ }
+}
 
 const sendMessage = async (text) => {
   const msg = (text || inputText.value).trim()
   if (!msg || isLoading.value) return
   inputText.value = ''
+  pushRecentPrompt(msg)
   await nextTick()
   autoResize()
   await chat.sendMessage({ text: msg })
@@ -120,12 +258,23 @@ const scrollToBottom = async () => {
     messagesContainer.value.scrollTop = messagesContainer.value.scrollHeight
 }
 
-watch(messages, scrollToBottom, { deep: true })
+watch(messages, () => {
+  scrollToBottom()
+  persistState()
+  broadcastState()
+}, { deep: true })
+
+watch(selectedModel, () => {
+  persistState()
+  broadcastState()
+})
 
 const clearChat = () => {
   chat.messages = []
   expandedTools.value = new Set()
   codeStore.clear()
+  persistState()
+  if (bc) { try { bc.postMessage({ type: 'clear' }) } catch { /* noop */ } }
 }
 
 // ─── Tool expand/collapse ──────────────────────────────────────────────────
@@ -390,6 +539,81 @@ const suggestions = [
   'List test automation projects',
   'Show GitOps settings',
 ]
+
+// ─── Intro-page intelligence ───────────────────────────────────────────────
+// A time-aware greeting + a context-aware "want to talk about X?" card +
+// dynamic shortcuts derived from whatever the user is currently looking at.
+
+const greeting = computed(() => {
+  // nowTick is touched in template via this computed so the hour stays current.
+  const h = new Date(nowTick.value).getHours()
+  if (h < 5)  return 'Working late'
+  if (h < 12) return 'Good morning'
+  if (h < 17) return 'Good afternoon'
+  if (h < 21) return 'Good evening'
+  return 'Working late'
+})
+
+const contextHero = computed(() => {
+  const ctx = pageContext.value
+  if (!ctx) return null
+  const where = ctx.scope || ctx.mfe || 'platform'
+  const entity = ctx.entity ? `${ctx.entity}` : null
+  return {
+    where,
+    entity,
+    icon: ({
+      workloads: '📦',
+      origin:    '🏗️',
+      assure:    '🧪',
+      flows:     '🚀',
+    })[ctx.mfe] || '✨',
+    // Build entity-aware quick prompts. They reference "this" and rely on
+    // clientContext arriving with the request to disambiguate.
+    queries: contextualQueries(ctx),
+  }
+})
+
+function contextualQueries(ctx) {
+  const mfe = ctx.mfe
+  const ent = ctx.entity
+  if (mfe === 'workloads' && ctx.scope === 'app-detail' && ent) {
+    return [
+      `Tell me about this app — current status and any problems`,
+      `Why is ${ent} in this state? Suggest next steps.`,
+      `Show me recent deployments and logs for ${ent}`,
+      `Scale ${ent} to 3 replicas`,
+    ]
+  }
+  if (mfe === 'workloads') {
+    return [
+      'Show apps in this namespace',
+      'Which apps are unhealthy right now?',
+      'List recent onboardings',
+    ]
+  }
+  if (mfe === 'origin') {
+    return [
+      'List infrastructure platforms',
+      'Which clusters need attention?',
+      'Show GitOps settings',
+    ]
+  }
+  if (mfe === 'assure') {
+    return [
+      'List my test projects',
+      'Run my latest test scenario',
+      'Generate a Playwright test from a description',
+    ]
+  }
+  if (mfe === 'flows') {
+    return [
+      'Show running pipelines',
+      'Why did the last build fail?',
+    ]
+  }
+  return ['Show platform health', 'List all environments']
+}
 </script>
 
 <template>
@@ -413,23 +637,6 @@ const suggestions = [
       bg-white/80 dark:bg-[rgba(7,11,20,0.78)] backdrop-blur-2xl
       border-b border-slate-200/50 dark:border-white/[0.05]
       shadow-[0_1px_0_rgba(0,0,0,0.04)] dark:shadow-[0_1px_0_rgba(255,255,255,0.025)]">
-
-      <div class="flex items-center gap-3">
-        <div class="w-8 h-8 rounded-xl
-          bg-gradient-to-br from-violet-500 to-indigo-600
-          flex items-center justify-center
-          border border-violet-400/30 dark:border-violet-400/20
-          shadow-[0_4px_16px_rgba(139,92,246,0.45),inset_0_1px_0_rgba(255,255,255,0.25)]
-          icon-float">
-          <svg class="w-4 h-4 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09z" />
-          </svg>
-        </div>
-        <div>
-          <p class="text-sm font-semibold text-slate-900 dark:text-white leading-none tracking-[-0.015em]">Platform AI</p>
-          <p class="text-[10px] text-slate-400 dark:text-slate-500 leading-none mt-0.5 tracking-[0.025em]">Workloads · Origin · Assure</p>
-        </div>
-      </div>
 
       <div class="ml-auto flex items-center gap-2">
         <!-- Live indicator -->
@@ -524,33 +731,105 @@ const suggestions = [
             leave-active-class="transition duration-200 ease-in"
             leave-from-class="opacity-100"
             leave-to-class="opacity-0">
-            <div v-if="messages.length === 0" class="flex flex-col items-center pt-8 pb-6">
+            <div v-if="messages.length === 0" class="flex flex-col items-center pt-6 pb-6">
 
-              <!-- Hero -->
-              <div class="relative mb-5">
-                <!-- Outer pulse ring -->
-                <div class="absolute inset-0 rounded-2xl bg-violet-500/20 dark:bg-violet-500/15 blur-xl scale-150 animate-pulse"></div>
-                <div class="relative w-16 h-16 rounded-2xl
-                  bg-gradient-to-br from-violet-500 to-indigo-600
+              <!-- Animated aurora hero -->
+              <div class="relative mb-6">
+                <div class="absolute -inset-12 opacity-60 dark:opacity-50 pointer-events-none">
+                  <div class="absolute top-0 left-0 w-32 h-32 rounded-full bg-violet-500/30 dark:bg-violet-500/25 blur-3xl animate-aurora-1"></div>
+                  <div class="absolute top-0 right-0 w-32 h-32 rounded-full bg-indigo-500/30 dark:bg-indigo-500/25 blur-3xl animate-aurora-2"></div>
+                  <div class="absolute bottom-0 left-1/2 w-32 h-32 rounded-full bg-fuchsia-500/25 dark:bg-fuchsia-500/20 blur-3xl animate-aurora-3"></div>
+                </div>
+                <div class="relative w-20 h-20 rounded-[28%]
+                  bg-gradient-to-br from-violet-500 via-indigo-500 to-blue-600
                   flex items-center justify-center
-                  border border-violet-400/30 dark:border-violet-400/20
-                  shadow-[0_8px_40px_rgba(139,92,246,0.5),0_2px_12px_rgba(99,102,241,0.3),inset_0_1px_0_rgba(255,255,255,0.25)]
+                  border border-white/20
+                  shadow-[0_20px_60px_-12px_rgba(99,102,241,0.55),inset_0_1px_0_rgba(255,255,255,0.25)]
                   icon-float">
-                  <svg class="w-8 h-8 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+                  <svg class="w-10 h-10 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09z" />
                   </svg>
                 </div>
               </div>
 
-              <h2 class="text-[22px] font-bold mb-1.5 tracking-[-0.03em] text-center">
-                <span class="text-gradient">Platform Intelligence</span>
+              <!-- Time-aware greeting -->
+              <h2 class="text-[26px] font-bold mb-1.5 tracking-[-0.035em] text-center text-slate-900 dark:text-white">
+                {{ greeting }}.
+                <span class="text-gradient">What shall we build?</span>
               </h2>
-              <p class="text-[12.5px] text-slate-400 dark:text-slate-500 mb-8 text-center leading-relaxed font-light">
-                Manage workloads, infrastructure and tests — all in one conversation.
+              <p class="text-[13px] text-slate-500 dark:text-slate-400 mb-7 text-center leading-relaxed">
+                Ask anything about your platform — workloads, infrastructure, tests, deployments.
               </p>
 
-              <!-- Domain tiles -->
-              <div class="grid grid-cols-3 gap-3 w-full max-w-2xl mb-7">
+              <!-- ── Context spotlight (only when an MFE has published context) ── -->
+              <div v-if="contextHero"
+                class="w-full max-w-2xl mb-7 group rounded-2xl border border-violet-200/60 dark:border-violet-400/20
+                  bg-gradient-to-br from-violet-50 via-white to-indigo-50
+                  dark:from-violet-500/[0.08] dark:via-slate-900/40 dark:to-indigo-500/[0.08]
+                  shadow-[0_4px_24px_-4px_rgba(139,92,246,0.15)] dark:shadow-[0_4px_24px_-4px_rgba(139,92,246,0.25)]
+                  overflow-hidden"
+              >
+                <div class="px-5 py-4 flex items-start gap-3 border-b border-violet-200/40 dark:border-violet-400/10">
+                  <div class="w-10 h-10 rounded-xl bg-white/80 dark:bg-white/5 flex items-center justify-center text-xl flex-shrink-0 border border-violet-200/50 dark:border-violet-400/20">
+                    {{ contextHero.icon }}
+                  </div>
+                  <div class="flex-1 min-w-0">
+                    <div class="flex items-center gap-2">
+                      <span class="text-[10px] uppercase tracking-[0.1em] font-semibold text-violet-600 dark:text-violet-400">In context</span>
+                      <span class="w-1 h-1 rounded-full bg-violet-400/60"></span>
+                      <span class="text-[11px] text-slate-500 dark:text-slate-500 capitalize">{{ contextHero.where }}</span>
+                    </div>
+                    <p class="text-[14px] font-semibold text-slate-900 dark:text-white tracking-[-0.01em] mt-0.5 truncate">
+                      <template v-if="contextHero.entity">Want to talk about <span class="text-violet-600 dark:text-violet-400">{{ contextHero.entity }}</span>?</template>
+                      <template v-else>I see what you're looking at.</template>
+                    </p>
+                  </div>
+                </div>
+                <div class="px-3 py-3 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  <button v-for="q in contextHero.queries" :key="q"
+                    @click="sendMessage(q)"
+                    class="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-left
+                      bg-white dark:bg-white/[0.04]
+                      border border-violet-200/60 dark:border-violet-400/15
+                      hover:bg-violet-50 dark:hover:bg-violet-500/[0.12]
+                      hover:border-violet-300 dark:hover:border-violet-400/30
+                      transition-all duration-150 active:scale-[0.985]">
+                    <svg class="w-3.5 h-3.5 text-violet-600 dark:text-violet-400 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                    </svg>
+                    <span class="text-[12px] font-medium text-slate-800 dark:text-slate-200 leading-snug">{{ q }}</span>
+                  </button>
+                </div>
+              </div>
+
+              <!-- ── Recently asked (when there's history) ── -->
+              <div v-if="recentPrompts.length > 0" class="w-full max-w-2xl mb-7">
+                <div class="flex items-center gap-2 mb-2 px-1">
+                  <svg class="w-3 h-3 text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                  </svg>
+                  <span class="text-[10px] uppercase tracking-[0.12em] font-semibold text-slate-400 dark:text-slate-500">Pick up where you left off</span>
+                </div>
+                <div class="flex flex-wrap gap-1.5">
+                  <button v-for="p in recentPrompts" :key="p"
+                    @click="sendMessage(p)"
+                    class="px-3 py-1.5 rounded-full text-[11px] font-medium
+                      bg-white dark:bg-white/[0.06]
+                      border border-slate-300 dark:border-white/[0.1]
+                      text-slate-700 dark:text-slate-200
+                      shadow-sm dark:shadow-none
+                      hover:bg-violet-50 dark:hover:bg-violet-500/[0.15]
+                      hover:border-violet-400/70 dark:hover:border-violet-400/40
+                      hover:text-violet-700 dark:hover:text-violet-300
+                      transition-all duration-150 active:scale-95 max-w-full truncate"
+                    :title="p">
+                    {{ p }}
+                  </button>
+                </div>
+              </div>
+
+              <!-- ── Domain tiles (always visible) ── -->
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 w-full max-w-2xl mb-7">
                 <div v-for="(d, di) in domains" :key="d.name"
                   class="suggestion-card rounded-2xl overflow-hidden
                     border transition-all duration-200 hover:-translate-y-0.5
@@ -560,7 +839,6 @@ const suggestions = [
                   :class="[d.color, d.border]"
                   :style="`animation-delay:${di * 80}ms`">
                   <div class="px-4 pt-4 pb-3">
-                    <!-- Domain header -->
                     <div class="flex items-center gap-2 mb-3">
                       <span class="text-xl leading-none">{{ d.icon }}</span>
                       <div>
@@ -568,40 +846,52 @@ const suggestions = [
                         <div class="text-[9.5px] text-slate-400 dark:text-slate-500 mt-0.5 leading-none">{{ d.tagline }}</div>
                       </div>
                     </div>
-                    <!-- Query list -->
                     <div class="space-y-1.5">
                       <button v-for="q in d.queries" :key="q"
                         @click="sendMessage(q)"
                         class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl text-left
-                          bg-white/50 dark:bg-white/[0.05]
-                          hover:bg-white/90 dark:hover:bg-white/[0.1]
-                          border border-white/60 dark:border-white/[0.07]
-                          hover:border-white/80 dark:hover:border-white/[0.14]
+                          bg-white dark:bg-white/[0.06]
+                          hover:bg-white dark:hover:bg-white/[0.12]
+                          border border-slate-200/80 dark:border-white/[0.1]
+                          hover:border-slate-300 dark:hover:border-white/[0.18]
+                          shadow-sm dark:shadow-none
                           transition-all duration-150 group active:scale-[0.98]">
-                        <span class="w-1 h-1 rounded-full flex-shrink-0 opacity-60" :class="d.dot"></span>
-                        <span class="text-[10.5px] text-slate-600 dark:text-slate-400 group-hover:text-slate-900 dark:group-hover:text-slate-200 leading-snug transition-colors truncate">{{ q }}</span>
+                        <span class="w-1.5 h-1.5 rounded-full flex-shrink-0" :class="d.dot"></span>
+                        <span class="text-[10.5px] font-medium text-slate-700 dark:text-slate-300 group-hover:text-slate-900 dark:group-hover:text-white leading-snug transition-colors truncate">{{ q }}</span>
                       </button>
                     </div>
                   </div>
                 </div>
               </div>
 
-              <!-- Quick-fire chips -->
-              <div class="flex flex-wrap justify-center gap-2 max-w-xl">
+              <!-- ── Quick-fire chips ── -->
+              <div class="flex flex-wrap justify-center gap-2 max-w-xl mb-6">
                 <button v-for="(s, i) in suggestions" :key="s"
                   @click="sendMessage(s)"
                   class="suggestion-card px-3 py-1.5 rounded-full text-[11px] font-medium
-                    bg-white/60 dark:bg-white/[0.05] backdrop-blur-sm
-                    border border-slate-200/60 dark:border-white/[0.08]
-                    text-slate-600 dark:text-slate-400
-                    hover:bg-white/90 dark:hover:bg-violet-500/[0.1]
-                    hover:text-slate-900 dark:hover:text-slate-200
-                    hover:border-violet-300/50 dark:hover:border-violet-400/20
-                    shadow-[0_1px_6px_rgba(0,0,0,0.04)] dark:shadow-[0_1px_6px_rgba(0,0,0,0.25)]
+                    bg-white dark:bg-white/[0.06] backdrop-blur-sm
+                    border border-slate-300 dark:border-white/[0.1]
+                    text-slate-700 dark:text-slate-200
+                    hover:bg-violet-50 dark:hover:bg-violet-500/[0.15]
+                    hover:text-violet-700 dark:hover:text-violet-300
+                    hover:border-violet-400/70 dark:hover:border-violet-400/40
+                    shadow-sm dark:shadow-[0_1px_6px_rgba(0,0,0,0.25)]
                     transition-all duration-150 hover:-translate-y-px active:scale-95"
                   :style="`animation-delay:${(i + domains.length) * 55}ms`">
                   {{ s }}
                 </button>
+              </div>
+
+              <!-- ── Status footer ── -->
+              <div class="flex items-center gap-3 text-[10.5px] text-slate-500 dark:text-slate-500">
+                <span class="flex items-center gap-1.5">
+                  <span :class="['w-1.5 h-1.5 rounded-full', mcpInfo.ready ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400']"></span>
+                  <span>{{ mcpInfo.ready ? 'Live' : 'Connecting…' }}</span>
+                </span>
+                <span class="w-1 h-1 rounded-full bg-slate-300 dark:bg-slate-700"></span>
+                <span>Workloads · Origin · Assure</span>
+                <span class="w-1 h-1 rounded-full bg-slate-300 dark:bg-slate-700"></span>
+                <span class="hidden sm:inline">Press <kbd class="px-1 py-0.5 rounded bg-slate-100 dark:bg-white/[0.06] border border-slate-300/70 dark:border-white/[0.08] text-[9.5px] font-mono">⌘J</kbd> to toggle</span>
               </div>
             </div>
           </Transition>
@@ -1223,4 +1513,12 @@ const suggestions = [
   background-clip: text;
   animation: gradientShift 4s ease infinite;
 }
+
+/* ── Aurora orbs behind the intro hero ──────────────────────────────────── */
+@keyframes aurora1 { 0%, 100% { transform: translate(0,0) scale(1); } 50% { transform: translate(-12px,8px) scale(1.15); } }
+@keyframes aurora2 { 0%, 100% { transform: translate(0,0) scale(1.05); } 50% { transform: translate(10px,-8px) scale(0.95); } }
+@keyframes aurora3 { 0%, 100% { transform: translate(0,0) scale(1); } 50% { transform: translate(0,12px) scale(1.1); } }
+.animate-aurora-1 { animation: aurora1 9s ease-in-out infinite; }
+.animate-aurora-2 { animation: aurora2 11s ease-in-out infinite; }
+.animate-aurora-3 { animation: aurora3 13s ease-in-out infinite; }
 </style>
