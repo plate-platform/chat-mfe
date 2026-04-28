@@ -244,10 +244,9 @@ body { margin: 0; padding: 0; }
   text-transform: uppercase;
 }
 
-.md-copy {
+.md-copy, .md-apply {
   font-size: 10px;
   font-weight: 500;
-  color: #64748b;
   background: none;
   border: none;
   cursor: pointer;
@@ -257,11 +256,22 @@ body { margin: 0; padding: 0; }
   letter-spacing: 0.02em;
   font-family: inherit;
 }
+.md-copy { color: #64748b; }
 .md-copy:hover {
   background: rgba(148, 163, 184, 0.12);
   color: #cbd5e1;
 }
 .md-copy.copied { color: #34d399; }
+.md-apply {
+  color: #10b981;
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  margin-right: 4px;
+}
+.md-apply:hover {
+  background: rgba(16, 185, 129, 0.12);
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.4);
+}
 
 .md-code pre {
   margin: 0;

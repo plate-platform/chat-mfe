@@ -346,9 +346,74 @@ const onToolLeave = (el) => {
   })
 }
 
-// ─── Markdown + code copy ─────────────────────────────────────────────────
+// ─── Markdown + code copy / apply ─────────────────────────────────────────
 const codeStore = new Map()
 let _cbSeq = 0
+
+// Track the most recent workspace_read_file call so that "Apply to file"
+// buttons in code blocks know which project + path to write to.
+const lastReadContext = ref(null) // { project_id, path }
+watch(messages, (msgs) => {
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const parts = msgs[i].parts ?? []
+    for (let j = parts.length - 1; j >= 0; j--) {
+      const p = parts[j]
+      if (p.type === 'tool-invocation'
+          && p.toolInvocation?.toolName === 'workspace_read_file'
+          && (p.toolInvocation?.state === 'result' || p.toolInvocation?.state === 'output-available')
+          && p.toolInvocation?.args?.project_id) {
+        lastReadContext.value = {
+          project_id: p.toolInvocation.args.project_id,
+          path: p.toolInvocation.args.path,
+        }
+        return
+      }
+    }
+  }
+}, { deep: true })
+
+// State for the "Apply to file" modal (code-block fallback)
+const applyModal = ref(null) // { code, project_id, path } | null
+const applyModalPath = ref('')
+const applyModalProjectId = ref('')
+const applyModalPending = ref(false)
+const applyModalError = ref('')
+
+const openApplyModal = (cbid) => {
+  const code = codeStore.get(cbid)
+  if (!code) return
+  applyModalPath.value = lastReadContext.value?.path ?? ''
+  applyModalProjectId.value = lastReadContext.value?.project_id ?? ''
+  applyModalError.value = ''
+  applyModal.value = { code }
+}
+
+const confirmApplyModal = async () => {
+  if (!applyModal.value || !applyModalPath.value.trim() || !applyModalProjectId.value.trim()) return
+  applyModalPending.value = true
+  applyModalError.value = ''
+  try {
+    const resp = await fetch(`${AI_CHAT_API}/api/execute-write`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(authToken.value ? { Authorization: authToken.value } : {}),
+      },
+      body: JSON.stringify({
+        project_id: applyModalProjectId.value.trim(),
+        path: applyModalPath.value.trim(),
+        content: applyModal.value.code,
+      }),
+    })
+    const result = await resp.json()
+    if (!resp.ok) throw new Error(result.error || 'Write failed')
+    applyModal.value = null
+  } catch (err) {
+    applyModalError.value = String(err)
+  } finally {
+    applyModalPending.value = false
+  }
+}
 
 marked.use({
   gfm: true,
@@ -366,6 +431,7 @@ marked.use({
         `<div class="md-code">`,
         `<div class="md-code-hdr">`,
         `<span class="md-code-lang">${langLabel}</span>`,
+        `<button class="md-apply" data-cbid="${id}">Apply to file</button>`,
         `<button class="md-copy" data-cbid="${id}">Copy</button>`,
         `</div>`,
         `<pre><code>${escaped}</code></pre>`,
@@ -379,6 +445,9 @@ const renderMd = (text) =>
   DOMPurify.sanitize(marked.parse(text || ''), { ADD_ATTR: ['data-cbid'] })
 
 const handleMdClick = (e) => {
+  const applyBtn = e.target.closest('.md-apply')
+  if (applyBtn) { openApplyModal(applyBtn.dataset.cbid); return }
+
   const btn = e.target.closest('.md-copy')
   if (!btn) return
   const code = codeStore.get(btn.dataset.cbid)
@@ -1594,6 +1663,92 @@ function contextualQueries(ctx) {
     </div>
 
   </div>
+
+  <!-- ── Apply-to-file modal (code block fallback) ── -->
+  <Transition
+    enter-active-class="transition duration-200 ease-out"
+    enter-from-class="opacity-0"
+    enter-to-class="opacity-100"
+    leave-active-class="transition duration-150 ease-in"
+    leave-from-class="opacity-100"
+    leave-to-class="opacity-0">
+    <div v-if="applyModal"
+      class="fixed inset-0 z-50 flex items-center justify-center p-4"
+      @click.self="applyModal = null">
+      <div class="absolute inset-0 bg-black/40 backdrop-blur-sm"></div>
+      <div class="relative w-full max-w-lg rounded-2xl overflow-hidden
+        bg-white dark:bg-[#0f1623]
+        border border-slate-200/80 dark:border-white/[0.08]
+        shadow-[0_24px_80px_rgba(0,0,0,0.25)]">
+        <!-- Header -->
+        <div class="flex items-center gap-3 px-5 py-4 border-b border-slate-100 dark:border-white/[0.06]">
+          <span class="text-base">✏️</span>
+          <span class="font-semibold text-slate-800 dark:text-slate-100 flex-1">Apply to file</span>
+          <button @click="applyModal = null"
+            class="w-6 h-6 flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.06] transition-colors">
+            <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/>
+            </svg>
+          </button>
+        </div>
+        <!-- Fields -->
+        <div class="px-5 py-4 space-y-3">
+          <div>
+            <label class="block text-[11px] font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1.5">Project ID</label>
+            <input v-model="applyModalProjectId" type="text" placeholder="e.g. de2ec137-1559-4229-85ff-…"
+              class="w-full px-3 py-2 rounded-lg text-sm
+                bg-slate-50 dark:bg-white/[0.05]
+                border border-slate-200 dark:border-white/[0.1]
+                text-slate-800 dark:text-slate-200
+                placeholder-slate-400 dark:placeholder-slate-600
+                outline-none focus:border-violet-400 dark:focus:border-violet-500 transition-colors" />
+          </div>
+          <div>
+            <label class="block text-[11px] font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1.5">File path</label>
+            <input v-model="applyModalPath" type="text" placeholder="e.g. src/test/java/LoginPage.java"
+              class="w-full px-3 py-2 rounded-lg text-sm font-mono
+                bg-slate-50 dark:bg-white/[0.05]
+                border border-slate-200 dark:border-white/[0.1]
+                text-slate-800 dark:text-slate-200
+                placeholder-slate-400 dark:placeholder-slate-600
+                outline-none focus:border-violet-400 dark:focus:border-violet-500 transition-colors" />
+          </div>
+          <!-- Code preview -->
+          <div class="rounded-lg overflow-hidden border border-slate-200/60 dark:border-white/[0.08]">
+            <div class="px-3 py-1 bg-slate-100/60 dark:bg-white/[0.04] border-b border-slate-200/50 dark:border-white/[0.06]">
+              <span class="text-[9px] uppercase tracking-wider text-slate-400 font-semibold">Content to write</span>
+            </div>
+            <pre class="p-3 text-[10px] font-mono text-slate-700 dark:text-slate-300 overflow-auto max-h-40 leading-relaxed bg-slate-50/60 dark:bg-black/20">{{ applyModal?.code }}</pre>
+          </div>
+          <!-- Error -->
+          <p v-if="applyModalError" class="text-[11px] text-red-500 dark:text-red-400">{{ applyModalError }}</p>
+        </div>
+        <!-- Actions -->
+        <div class="flex items-center justify-end gap-2 px-5 py-3 border-t border-slate-100 dark:border-white/[0.06]">
+          <button @click="applyModal = null"
+            class="px-4 py-1.5 rounded-lg text-sm text-slate-600 dark:text-slate-400
+              hover:bg-slate-100 dark:hover:bg-white/[0.06] transition-colors">
+            Cancel
+          </button>
+          <button @click="confirmApplyModal"
+            :disabled="applyModalPending || !applyModalPath.trim() || !applyModalProjectId.trim()"
+            class="flex items-center gap-2 px-4 py-1.5 rounded-lg text-sm font-semibold
+              bg-emerald-500 text-white hover:bg-emerald-600 active:scale-95
+              transition-all duration-150 disabled:opacity-50 disabled:cursor-not-allowed">
+            <svg v-if="applyModalPending" class="w-3.5 h-3.5 animate-spin" fill="none" viewBox="0 0 24 24">
+              <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/>
+              <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/>
+            </svg>
+            <svg v-else class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/>
+            </svg>
+            Apply changes
+          </button>
+        </div>
+      </div>
+    </div>
+  </Transition>
+
 </template>
 
 <style scoped>
