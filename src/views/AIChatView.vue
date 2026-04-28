@@ -245,14 +245,16 @@ const handleKey = (e) => {
 }
 
 // ─── File-edit confirmation ────────────────────────────────────────────────
-// workspace_write_file is a "manual" tool on the backend — it streams the
-// tool call without executing. The frontend shows Apply/Discard, then calls
-// addToolOutput() which provides the result and resumes the AI turn.
+// workspace_write_file execute returns { __pendingApproval: true, path, content }
+// immediately without writing. The frontend shows Apply/Discard; on approval
+// it calls /api/execute-write to perform the actual write.
 
 const pendingWrites = ref(new Set())
+const completedWrites = ref(new Map()) // toolCallId → 'applied' | 'discarded'
 
 const approveWrite = async (toolInvocation) => {
-  const { toolCallId, args } = toolInvocation
+  const { toolCallId } = toolInvocation
+  const data = parseResult(toolInvocation.result) ?? {}
   pendingWrites.value = new Set([...pendingWrites.value, toolCallId])
   try {
     const resp = await fetch(`${AI_CHAT_API}/api/execute-write`, {
@@ -261,21 +263,19 @@ const approveWrite = async (toolInvocation) => {
         'Content-Type': 'application/json',
         ...(authToken.value ? { Authorization: authToken.value } : {}),
       },
-      body: JSON.stringify(args),
+      body: JSON.stringify({
+        project_id: data.project_id,
+        path: data.path,
+        content: data.content,
+      }),
     })
     const result = await resp.json()
-    await chat.addToolOutput({
-      tool: 'workspace_write_file',
-      toolCallId,
-      output: result,
-    })
+    if (!resp.ok) throw new Error(result.error || 'Write failed')
+    const next = new Map(completedWrites.value)
+    next.set(toolCallId, 'applied')
+    completedWrites.value = next
   } catch (err) {
-    await chat.addToolOutput({
-      tool: 'workspace_write_file',
-      toolCallId,
-      state: 'output-error',
-      errorText: String(err),
-    })
+    alert(`Failed to apply: ${err}`)
   } finally {
     const next = new Set(pendingWrites.value)
     next.delete(toolCallId)
@@ -283,12 +283,10 @@ const approveWrite = async (toolInvocation) => {
   }
 }
 
-const rejectWrite = async (toolInvocation) => {
-  await chat.addToolOutput({
-    tool: 'workspace_write_file',
-    toolCallId: toolInvocation.toolCallId,
-    output: { success: false, message: 'Edit discarded by user' },
-  })
+const rejectWrite = (toolInvocation) => {
+  const next = new Map(completedWrites.value)
+  next.set(toolInvocation.toolCallId, 'discarded')
+  completedWrites.value = next
 }
 
 const autoResize = () => {
@@ -1051,10 +1049,11 @@ function contextualQueries(ctx) {
                       <span v-if="shouldShowCursor(msg, pi)" class="cursor-blink">▋</span>
                     </div>
 
-                    <!-- workspace_write_file — awaiting user confirmation -->
+                    <!-- workspace_write_file — pending approval marker in result -->
                     <div v-else-if="part.type === 'tool-invocation'
                         && part.toolInvocation?.toolName === 'workspace_write_file'
-                        && part.toolInvocation?.state === 'call'"
+                        && part.toolInvocation?.state === 'result'
+                        && parseResult(part.toolInvocation.result)?.__pendingApproval"
                       class="rounded-2xl overflow-hidden text-xs
                         bg-white/50 dark:bg-white/[0.04] backdrop-blur-xl
                         border border-amber-300/60 dark:border-amber-500/25
@@ -1062,9 +1061,16 @@ function contextualQueries(ctx) {
                         dark:shadow-[0_2px_20px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.04)]">
                       <!-- Header -->
                       <div class="flex items-center gap-2.5 px-4 py-3">
-                        <span class="text-sm leading-none flex-shrink-0">✏️</span>
+                        <span class="text-sm leading-none flex-shrink-0">
+                          {{ completedWrites.get(part.toolInvocation.toolCallId) === 'applied' ? '✅' : completedWrites.get(part.toolInvocation.toolCallId) === 'discarded' ? '🚫' : '✏️' }}
+                        </span>
                         <span class="font-semibold text-slate-700 dark:text-slate-200 flex-1 tracking-[-0.01em]">Edit file</span>
-                        <span class="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-500/15 text-amber-700 dark:text-amber-400 font-medium">Review required</span>
+                        <span v-if="!completedWrites.has(part.toolInvocation.toolCallId)"
+                          class="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-500/15 text-amber-700 dark:text-amber-400 font-medium">Review required</span>
+                        <span v-else-if="completedWrites.get(part.toolInvocation.toolCallId) === 'applied'"
+                          class="text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 font-medium">Applied</span>
+                        <span v-else
+                          class="text-[10px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-white/[0.06] text-slate-500 dark:text-slate-400 font-medium">Discarded</span>
                       </div>
                       <!-- Path + content -->
                       <div class="px-4 pb-4 border-t border-slate-100/60 dark:border-white/[0.05]">
@@ -1072,16 +1078,16 @@ function contextualQueries(ctx) {
                           <svg class="w-3 h-3 text-slate-400 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/>
                           </svg>
-                          <code class="text-[11px] text-violet-700 dark:text-violet-300 font-mono">{{ part.toolInvocation.args?.path || '(unknown path)' }}</code>
+                          <code class="text-[11px] text-violet-700 dark:text-violet-300 font-mono">{{ parseResult(part.toolInvocation.result)?.path || '(unknown path)' }}</code>
                         </div>
                         <div class="mt-2 rounded-lg overflow-hidden border border-slate-200/50 dark:border-white/[0.08]">
                           <div class="px-3 py-1 bg-slate-100/60 dark:bg-white/[0.04] border-b border-slate-200/50 dark:border-white/[0.06]">
                             <span class="text-[9px] uppercase tracking-wider text-slate-400 dark:text-slate-500 font-semibold">Proposed content</span>
                           </div>
-                          <pre class="p-3 text-[10px] font-mono text-slate-700 dark:text-slate-300 overflow-x-auto max-h-52 leading-relaxed bg-slate-50/60 dark:bg-black/20">{{ part.toolInvocation.args?.content }}</pre>
+                          <pre class="p-3 text-[10px] font-mono text-slate-700 dark:text-slate-300 overflow-x-auto max-h-52 leading-relaxed bg-slate-50/60 dark:bg-black/20">{{ parseResult(part.toolInvocation.result)?.content }}</pre>
                         </div>
-                        <!-- Actions -->
-                        <div class="flex items-center gap-2 mt-3">
+                        <!-- Actions (hidden once decided) -->
+                        <div v-if="!completedWrites.has(part.toolInvocation.toolCallId)" class="flex items-center gap-2 mt-3">
                           <button
                             @click="approveWrite(part.toolInvocation)"
                             :disabled="pendingWrites.has(part.toolInvocation.toolCallId)"
