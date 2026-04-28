@@ -244,6 +244,53 @@ const handleKey = (e) => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage() }
 }
 
+// ─── File-edit confirmation ────────────────────────────────────────────────
+// workspace_write_file is a "manual" tool on the backend — it streams the
+// tool call without executing. The frontend shows Apply/Discard, then calls
+// addToolOutput() which provides the result and resumes the AI turn.
+
+const pendingWrites = ref(new Set())
+
+const approveWrite = async (toolInvocation) => {
+  const { toolCallId, args } = toolInvocation
+  pendingWrites.value = new Set([...pendingWrites.value, toolCallId])
+  try {
+    const resp = await fetch(`${AI_CHAT_API}/api/execute-write`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(authToken.value ? { Authorization: authToken.value } : {}),
+      },
+      body: JSON.stringify(args),
+    })
+    const result = await resp.json()
+    await chat.addToolOutput({
+      tool: 'workspace_write_file',
+      toolCallId,
+      output: result,
+    })
+  } catch (err) {
+    await chat.addToolOutput({
+      tool: 'workspace_write_file',
+      toolCallId,
+      state: 'output-error',
+      errorText: String(err),
+    })
+  } finally {
+    const next = new Set(pendingWrites.value)
+    next.delete(toolCallId)
+    pendingWrites.value = next
+  }
+}
+
+const rejectWrite = async (toolInvocation) => {
+  await chat.addToolOutput({
+    tool: 'workspace_write_file',
+    toolCallId: toolInvocation.toolCallId,
+    output: { success: false, message: 'Edit discarded by user' },
+  })
+}
+
 const autoResize = () => {
   if (!textareaEl.value) return
   textareaEl.value.style.height = 'auto'
@@ -935,6 +982,69 @@ function contextualQueries(ctx) {
                       <span v-if="shouldShowCursor(msg, pi)" class="cursor-blink">▋</span>
                     </div>
 
+                    <!-- workspace_write_file — awaiting user confirmation -->
+                    <div v-else-if="part.type === 'tool-invocation'
+                        && part.toolInvocation?.toolName === 'workspace_write_file'
+                        && part.toolInvocation?.state === 'call'"
+                      class="rounded-2xl overflow-hidden text-xs
+                        bg-white/50 dark:bg-white/[0.04] backdrop-blur-xl
+                        border border-amber-300/60 dark:border-amber-500/25
+                        shadow-[0_2px_20px_rgba(245,158,11,0.08),inset_0_1px_0_rgba(255,255,255,0.8)]
+                        dark:shadow-[0_2px_20px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.04)]">
+                      <!-- Header -->
+                      <div class="flex items-center gap-2.5 px-4 py-3">
+                        <span class="text-sm leading-none flex-shrink-0">✏️</span>
+                        <span class="font-semibold text-slate-700 dark:text-slate-200 flex-1 tracking-[-0.01em]">Edit file</span>
+                        <span class="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-500/15 text-amber-700 dark:text-amber-400 font-medium">Review required</span>
+                      </div>
+                      <!-- Path + content -->
+                      <div class="px-4 pb-4 border-t border-slate-100/60 dark:border-white/[0.05]">
+                        <div class="mt-2.5 flex items-center gap-1.5">
+                          <svg class="w-3 h-3 text-slate-400 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/>
+                          </svg>
+                          <code class="text-[11px] text-violet-700 dark:text-violet-300 font-mono">{{ part.toolInvocation.args?.path || '(unknown path)' }}</code>
+                        </div>
+                        <div class="mt-2 rounded-lg overflow-hidden border border-slate-200/50 dark:border-white/[0.08]">
+                          <div class="px-3 py-1 bg-slate-100/60 dark:bg-white/[0.04] border-b border-slate-200/50 dark:border-white/[0.06]">
+                            <span class="text-[9px] uppercase tracking-wider text-slate-400 dark:text-slate-500 font-semibold">Proposed content</span>
+                          </div>
+                          <pre class="p-3 text-[10px] font-mono text-slate-700 dark:text-slate-300 overflow-x-auto max-h-52 leading-relaxed bg-slate-50/60 dark:bg-black/20">{{ part.toolInvocation.args?.content }}</pre>
+                        </div>
+                        <!-- Actions -->
+                        <div class="flex items-center gap-2 mt-3">
+                          <button
+                            @click="approveWrite(part.toolInvocation)"
+                            :disabled="pendingWrites.has(part.toolInvocation.toolCallId)"
+                            class="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[11px] font-semibold
+                              bg-emerald-500 text-white hover:bg-emerald-600 active:scale-95
+                              transition-all duration-150 disabled:opacity-50 disabled:cursor-not-allowed">
+                            <svg v-if="!pendingWrites.has(part.toolInvocation.toolCallId)" class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
+                              <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/>
+                            </svg>
+                            <svg v-else class="w-3 h-3 animate-spin" fill="none" viewBox="0 0 24 24">
+                              <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/>
+                              <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/>
+                            </svg>
+                            Apply changes
+                          </button>
+                          <button
+                            @click="rejectWrite(part.toolInvocation)"
+                            :disabled="pendingWrites.has(part.toolInvocation.toolCallId)"
+                            class="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[11px] font-semibold
+                              border border-slate-200/80 dark:border-white/[0.1]
+                              text-slate-600 dark:text-slate-400
+                              hover:bg-slate-100 dark:hover:bg-white/[0.06] active:scale-95
+                              transition-all duration-150 disabled:opacity-50 disabled:cursor-not-allowed">
+                            <svg class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
+                              <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/>
+                            </svg>
+                            Discard
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
                     <!-- Tool in-progress shimmer pill -->
                     <div v-else-if="part.type === 'tool-invocation' && part.toolInvocation?.state === 'call'"
                       class="tool-shimmer inline-flex items-center gap-2 px-3.5 py-2 rounded-full
@@ -1452,11 +1562,26 @@ function contextualQueries(ctx) {
             :disabled="isLoading"
             @keydown="handleKey"
             @input="autoResize" />
+          <!-- Stop button — visible while the model is streaming -->
           <button
+            v-if="isLoading"
+            @click="chat.stop()"
+            title="Stop generating"
+            class="flex-shrink-0 w-8 h-8 rounded-[14px] flex items-center justify-center transition-all duration-150
+              bg-red-500/90 text-white border border-red-400/30
+              shadow-[0_4px_16px_rgba(239,68,68,0.4),inset_0_1px_0_rgba(255,255,255,0.2)]
+              hover:shadow-[0_6px_24px_rgba(239,68,68,0.5)] hover:scale-110 active:scale-95">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor">
+              <rect x="5" y="5" width="14" height="14" rx="2"/>
+            </svg>
+          </button>
+          <!-- Send button — visible when idle -->
+          <button
+            v-else
             @click="sendMessage()"
-            :disabled="!inputText.trim() || isLoading"
+            :disabled="!inputText.trim()"
             class="flex-shrink-0 w-8 h-8 rounded-[14px] flex items-center justify-center transition-all duration-150"
-            :class="inputText.trim() && !isLoading
+            :class="inputText.trim()
               ? 'bg-gradient-to-br from-violet-500 to-indigo-600 text-white border border-violet-400/30 shadow-[0_4px_16px_rgba(139,92,246,0.45),inset_0_1px_0_rgba(255,255,255,0.25)] hover:shadow-[0_6px_24px_rgba(139,92,246,0.55)] hover:scale-110 active:scale-95'
               : 'bg-slate-100 dark:bg-white/[0.07] text-slate-400 dark:text-slate-500 cursor-not-allowed border border-slate-200/60 dark:border-white/[0.06]'">
             <PaperAirplaneIcon class="w-4 h-4" />
